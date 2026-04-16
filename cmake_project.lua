@@ -673,7 +673,11 @@ function m.generate(prj)
 			return {}
 		end
 		if cfg.runtime == "Debug" then
-			rt = rt .. "Debug"
+			if cfg.staticruntime == "Off" or cfg.staticruntime == "Default" or cfg.staticruntime == nil then
+				rt = "MultiThreadedDebugDLL"
+			else
+				rt = "MultiThreadedDebug"
+			end
 		end
 		return {rt}
 	end, one_expression)
