@@ -203,7 +203,8 @@ local function command_directory(prj)
 end
 
 -- The options and defines that "files:" filters give single sources, such as an instruction set option for the one
--- source that holds a SIMD path, as source file properties
+-- source that holds a SIMD path, as source file properties, and the sources a filter takes out of the target's
+-- precompiled header (enablepch "Off"), which CMake would otherwise force-include into every source
 function m.fileoptions(prj)
 	table.foreachi(prj._.files, function(node)
 		if node.excludefrombuild then
@@ -220,7 +221,15 @@ function m.fileoptions(prj)
 		end
 		local options = generator_expression(prj, filefield("buildoptions"), table_expression)
 		local defines = generator_expression(prj, filefield("defines"), table_expression)
-		if #options == 0 and #defines == 0 then
+		-- A source property, not per configuration: set when every configuration turns the header off for the source
+		local skip_pch = generator_expression(prj, function(cfg)
+			local filecfg = p.fileconfig.getconfig(node, cfg)
+			if filecfg ~= nil and cfg.pchheader and cfg.enablepch ~= p.OFF and filecfg.enablepch == p.OFF then
+				return {"ON"}
+			end
+			return {}
+		end, one_expression) == "ON"
+		if #options == 0 and #defines == 0 and not skip_pch then
 			return
 		end
 		_p(0, 'set_source_files_properties("%s" PROPERTIES', path.getrelative(prj.workspace.location, node.abspath))
@@ -229,6 +238,9 @@ function m.fileoptions(prj)
 		end
 		if #defines > 0 then
 			_p(1, 'COMPILE_DEFINITIONS "%s"', table.concat(defines, ";"))
+		end
+		if skip_pch then
+			_p(1, 'SKIP_PRECOMPILE_HEADERS ON')
 		end
 		_p(0, ')')
 	end)
@@ -635,6 +647,9 @@ function m.generate(prj)
 		_p(1, 'CXX_STANDARD %s', cppdialect)
 		_p(1, 'CXX_STANDARD_REQUIRED YES')
 		_p(1, 'CXX_EXTENSIONS %s', extension)
+		-- No source is a C++20 module. Scanning for them costs a preprocessing step per source,
+		-- and its flags (-fmodules-ts) differ from the precompiled header's, so GCC rejects the header
+		_p(1, 'CXX_SCAN_FOR_MODULES OFF')
 		_p(0, ')')
 	end
 
