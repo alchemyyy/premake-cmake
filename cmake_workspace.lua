@@ -25,7 +25,8 @@ local m = cmake.workspace
 --
 function m.generate(wks)
 	p.utf8()
-	p.w('cmake_minimum_required(VERSION 3.16)')
+	-- 3.30 for the CXX_COMPILER_FRONTEND_VARIANT generator expression, which tells clang-cl's MSVC options apart
+	p.w('cmake_minimum_required(VERSION 3.30)')
 	p.w()
 
 	local _platforms = {}

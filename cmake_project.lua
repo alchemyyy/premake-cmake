@@ -111,7 +111,8 @@ function m.files(cfg)
 		local filecfg = p.fileconfig.getconfig(node, cfg)
 		local rule = p.global.getRuleForFile(node.name, prj.rules)
 
-		if p.fileconfig.hasFileSettings(filecfg) then
+		-- A file with build commands is built by them; one with other settings, such as its own options, compiles
+		if p.fileconfig.hasFileSettings(filecfg) and #filecfg.buildcommands > 0 then
 			if filecfg.compilebuildoutputs then
 				for _, output in ipairs(filecfg.buildoutputs) do
 					table.insert(files, string.format('%s', path.getrelative(prj.workspace.location, output)))
@@ -195,6 +196,44 @@ local function generator_expression(prj, callback, mode)
 	end
 end
 
+-- premake writes a build command's paths relative to the project's location, so the command runs there,
+-- not in the build directory where CMake runs commands by default
+local function command_directory(prj)
+	return "${CMAKE_CURRENT_SOURCE_DIR}/" .. path.getrelative(prj.workspace.location, prj.location)
+end
+
+-- The options and defines that "files:" filters give single sources, such as an instruction set option for the one
+-- source that holds a SIMD path, as source file properties
+function m.fileoptions(prj)
+	table.foreachi(prj._.files, function(node)
+		if node.excludefrombuild then
+			return
+		end
+		local function filefield(name)
+			return function(cfg)
+				local filecfg = p.fileconfig.getconfig(node, cfg)
+				if filecfg == nil or #filecfg.buildcommands > 0 then
+					return {}
+				end
+				return filecfg[name] or {}
+			end
+		end
+		local options = generator_expression(prj, filefield("buildoptions"), table_expression)
+		local defines = generator_expression(prj, filefield("defines"), table_expression)
+		if #options == 0 and #defines == 0 then
+			return
+		end
+		_p(0, 'set_source_files_properties("%s" PROPERTIES', path.getrelative(prj.workspace.location, node.abspath))
+		if #options > 0 then
+			_p(1, 'COMPILE_OPTIONS "%s"', table.concat(options, ";"))
+		end
+		if #defines > 0 then
+			_p(1, 'COMPILE_DEFINITIONS "%s"', table.concat(defines, ";"))
+		end
+		_p(0, ')')
+	end)
+end
+
 local function generate_prebuild(prj)
 	local prebuildcommands, same_output_by_cfg = generator_expression(prj, function(cfg)
 		local res = {}
@@ -228,6 +267,7 @@ local function generate_prebuild(prj)
 	if not same_output_by_cfg then
 		_p(1, 'COMMAND_EXPAND_LISTS')
 	end
+	_p(1, 'WORKING_DIRECTORY "%s"', command_directory(prj))
 	_p(0, ')')
 	_p(0, 'add_dependencies(%s prebuild-%s)', prj.name, prj.name)
 end
@@ -263,6 +303,7 @@ local function generate_prelink(prj)
 	if not same_output_by_cfg then
 		_p(1, 'COMMAND_EXPAND_LISTS')
 	end
+	_p(1, 'WORKING_DIRECTORY "%s"', command_directory(prj))
 	_p(0, ')')
 end
 
@@ -298,6 +339,7 @@ local function generate_postbuild(prj)
 	if not same_output_by_cfg then
 		_p(1, 'COMMAND_EXPAND_LISTS')
 	end
+	_p(1, 'WORKING_DIRECTORY "%s"', command_directory(prj))
 	_p(0, ')')
 end
 
@@ -367,6 +409,7 @@ function m.generate(prj)
 		_p(1, '%s', file);
 	end
 	_p(')')
+	m.fileoptions(prj)
 
 	-- output name
 	_p(0, 'set_target_properties("%s" PROPERTIES OUTPUT_NAME %s)', prj.name, generator_expression(prj, function(cfg) return {cfg.buildtarget.basename} end, one_expression))
@@ -380,6 +423,9 @@ function m.generate(prj)
 	end, one_expression)
 	if #targetprefix > 0 then
 		_p(0, 'set_target_properties("%s" PROPERTIES PREFIX "%s")', prj.name, targetprefix)
+	elseif project.getfirstconfig(prj).targetprefix == "" then
+		-- An explicitly empty prefix drops CMake's own, lib on Linux
+		_p(0, 'set_target_properties("%s" PROPERTIES PREFIX "")', prj.name)
 	end
 
 	local targetsuffix = generator_expression(prj, function(cfg)
@@ -408,9 +454,11 @@ function m.generate(prj)
 		-- Multi-configuration generators appends a per-configuration subdirectory
 		-- to the specified directory (unless a generator expression is used)
 		-- for XXX_OUTPUT_DIRECTORY but not for XXX_OUTPUT_DIRECTORY_<CONFIG>
-		_p(1, 'ARCHIVE_OUTPUT_DIRECTORY_%s "%s"', cmake.cfgname(cfg):upper(), path.getrelative(prj.workspace.location, cfg.buildtarget.directory))
-		_p(1, 'LIBRARY_OUTPUT_DIRECTORY_%s "%s"', cmake.cfgname(cfg):upper(), path.getrelative(prj.workspace.location, cfg.buildtarget.directory))
-		_p(1, 'RUNTIME_OUTPUT_DIRECTORY_%s "%s"', cmake.cfgname(cfg):upper(), path.getrelative(prj.workspace.location, cfg.buildtarget.directory))
+		-- CMake takes a relative output directory from the build directory, premake's targetdir is the workspace's
+		local output_directory = "${CMAKE_CURRENT_SOURCE_DIR}/" .. path.getrelative(prj.workspace.location, cfg.buildtarget.directory)
+		_p(1, 'ARCHIVE_OUTPUT_DIRECTORY_%s "%s"', cmake.cfgname(cfg):upper(), output_directory)
+		_p(1, 'LIBRARY_OUTPUT_DIRECTORY_%s "%s"', cmake.cfgname(cfg):upper(), output_directory)
+		_p(1, 'RUNTIME_OUTPUT_DIRECTORY_%s "%s"', cmake.cfgname(cfg):upper(), output_directory)
 	end
 	_p(0, ')')
 
@@ -690,20 +738,20 @@ function m.generate(prj)
 		local res = {}
 		if cfg.optimize then
 			if cfg.optimize == "Off" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Od>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O0>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Od>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-O0>')
 			elseif cfg.optimize == "On" or cfg.optimize == "Debug" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Og>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Og>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Og>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Og>')
 			elseif cfg.optimize == "Size" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/O1>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Os>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/O1>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Os>')
 			elseif cfg.optimize == "Speed" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/O2>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O2>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/O2>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-O2>')
 			elseif cfg.optimize == "Full" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Ox>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Ox>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-O3>')
 			end
 		end
 		return res
@@ -721,13 +769,13 @@ function m.generate(prj)
 		local res = {}
 		if cfg.symbols then
 			if cfg.symbols == "On" or cfg.symbols == "Full" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Zi>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-g>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Zi>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-g>')
 			elseif cfg.symbols == "FastLink" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/ZI>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-g>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/ZI>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-g>')
 			elseif cfg.symbols == "Off" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-g0>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-g0>')
 			end
 		end
 		return res
@@ -745,11 +793,11 @@ function m.generate(prj)
 		local res = {}
 		if cfg.debugformat then
 			if cfg.debugformat == "SplitDwarf" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-gsplit-dwarf>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-gsplit-dwarf>')
 			elseif cfg.debugformat == "Dwarf" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-gdwarf>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-gdwarf>')
 			elseif cfg.debugformat == "c7" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Z7>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Z7>')
 			end
 		end
 		return res
@@ -767,20 +815,20 @@ function m.generate(prj)
 		local res = {}
 		if cfg.warnings then
 			if cfg.warnings == "Off" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/W0>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W0>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-w>')
 			elseif cfg.warnings == "Default" then
 				-- default, no flags needed
 			elseif cfg.warnings == "High" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/W4>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wall>')
 			elseif cfg.warnings == "Extra" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/W4>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wextra>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wall>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wextra>')
 			elseif cfg.warnings == "Everything" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Wall>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Weverything>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Wall>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Weverything>')
 			end
 		end
 		return res
@@ -798,11 +846,11 @@ function m.generate(prj)
 		local res = {}
 		if cfg.externalwarnings then
 			if cfg.externalwarnings == "Off" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-system-headers>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wno-system-headers>')
 			elseif cfg.externalwarnings == "Default" then
 				-- default, no flags needed
 			elseif cfg.externalwarnings == "High" or cfg.externalwarnings == "Extra" or cfg.externalwarnings == "Everything" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wsystem-headers>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wsystem-headers>')
 			end
 		end
 		return res
@@ -820,8 +868,8 @@ function m.generate(prj)
 		local res = {}
 		if cfg.enablewarnings and #cfg.enablewarnings > 0 then
 			for _, w in ipairs(cfg.enablewarnings) do
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/w1' .. w .. '>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-W' .. w .. '>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/w1' .. w .. '>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-W' .. w .. '>')
 			end
 		end
 		return res
@@ -838,8 +886,8 @@ function m.generate(prj)
 		local res = {}
 		if cfg.disablewarnings and #cfg.disablewarnings > 0 then
 			for _, w in ipairs(cfg.disablewarnings) do
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/wd' .. w .. '>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-' .. w .. '>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/wd' .. w .. '>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wno-' .. w .. '>')
 			end
 		end
 		return res
@@ -856,8 +904,8 @@ function m.generate(prj)
 	local fatalwarnings_opts = generator_expression(prj, function(cfg)
 		local res = {}
 		if cfg.fatalwarnings and #cfg.fatalwarnings > 0 then
-			table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/WX>')
-			table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Werror>')
+			table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/WX>')
+			table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Werror>')
 		end
 		return res
 	end, table_expression)
@@ -874,11 +922,11 @@ function m.generate(prj)
 		local res = {}
 		if cfg.rtti then
 			if cfg.rtti == "Off" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/GR->')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-rtti>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/GR->')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fno-rtti>')
 			elseif cfg.rtti == "On" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/GR>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-frtti>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/GR>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-frtti>')
 			end
 		end
 		return res
@@ -896,15 +944,15 @@ function m.generate(prj)
 		local res = {}
 		if cfg.exceptionhandling then
 			if cfg.exceptionhandling == "Off" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/EHs-c->')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-exceptions>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-c->')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fno-exceptions>')
 			elseif cfg.exceptionhandling == "On" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/EHsc>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHsc>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fexceptions>')
 			elseif cfg.exceptionhandling == "SEH" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/EHa>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHa>')
 			elseif cfg.exceptionhandling == "CThrow" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/EHsc>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHsc>')
 			end
 		end
 		return res
@@ -922,11 +970,11 @@ function m.generate(prj)
 		local res = {}
 		if cfg.floatingpoint then
 			if cfg.floatingpoint == "Fast" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/fp:fast>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffast-math>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/fp:fast>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-ffast-math>')
 			elseif cfg.floatingpoint == "Strict" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffloat-store>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/fp:strict>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-ffloat-store>')
 			end
 		end
 		return res
@@ -978,11 +1026,11 @@ function m.generate(prj)
 		local res = {}
 		if cfg.omitframepointer then
 			if cfg.omitframepointer == "On" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Oy>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fomit-frame-pointer>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Oy>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fomit-frame-pointer>')
 			elseif cfg.omitframepointer == "Off" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Oy->')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-omit-frame-pointer>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Oy->')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fno-omit-frame-pointer>')
 			end
 		end
 		return res
@@ -999,8 +1047,8 @@ function m.generate(prj)
 	local unsignedchar_options = generator_expression(prj, function(cfg)
 		local res = {}
 		if cfg.unsignedchar then
-			table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/J>')
-			table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-funsigned-char>')
+			table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/J>')
+			table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-funsigned-char>')
 		end
 		return res
 	end, table_expression)
@@ -1015,7 +1063,7 @@ function m.generate(prj)
 	-- OpenMP
 	local openmp_options = generator_expression(prj, function(cfg)
 		if cfg.openmp == "On" then
-			return {"$<$<CXX_COMPILER_ID:MSVC>:/openmp>", "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fopenmp>"}
+			return {"$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/openmp>", "$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fopenmp>"}
 		end
 		return {}
 	end, table_expression)
@@ -1032,8 +1080,8 @@ function m.generate(prj)
 		local res = {}
 		if cfg.structmemberalign then
 			local val = tostring(cfg.structmemberalign)
-			table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/Zp' .. val .. '>')
-			table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fpack-struct=' .. val .. '>')
+			table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/Zp' .. val .. '>')
+			table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fpack-struct=' .. val .. '>')
 		end
 		return res
 	end, table_expression)
@@ -1050,11 +1098,11 @@ function m.generate(prj)
 		local res = {}
 		if cfg.buffersecuritycheck then
 			if cfg.buffersecuritycheck == "On" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/GS>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fstack-protector>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/GS>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fstack-protector>')
 			elseif cfg.buffersecuritycheck == "Off" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/GS->')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-stack-protector>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/GS->')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fno-stack-protector>')
 			end
 		end
 		return res
@@ -1072,16 +1120,16 @@ function m.generate(prj)
 		local res = {}
 		if cfg.strictaliasing then
 			if cfg.strictaliasing == "Off" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-strict-aliasing>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fno-strict-aliasing>')
 			elseif cfg.strictaliasing == "Level1" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fstrict-aliasing>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wstrict-aliasing=1>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fstrict-aliasing>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wstrict-aliasing=1>')
 			elseif cfg.strictaliasing == "Level2" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fstrict-aliasing>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wstrict-aliasing=2>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fstrict-aliasing>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wstrict-aliasing=2>')
 			elseif cfg.strictaliasing == "Level3" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fstrict-aliasing>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wstrict-aliasing=3>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fstrict-aliasing>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wstrict-aliasing=3>')
 			end
 		end
 		return res
@@ -1098,7 +1146,7 @@ function m.generate(prj)
 	local editandcontinue_options = generator_expression(prj, function(cfg)
 		local res = {}
 		if cfg.editandcontinue == "On" then
-			table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/ZI>')
+			table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/ZI>')
 		elseif cfg.editandcontinue == "Off" then
 			-- default, no special flag needed
 		end
@@ -1116,6 +1164,7 @@ function m.generate(prj)
 	local multiprocessor_options = generator_expression(prj, function(cfg)
 		local res = {}
 		if cfg.multiprocessorcompile == "On" then
+			-- cl.exe's own: clang-cl compiles one source per process and warns about it on every source
 			table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/MP>')
 		end
 		return res
@@ -1134,29 +1183,29 @@ function m.generate(prj)
 		if cfg.vectorextensions then
 			local ext = cfg.vectorextensions
 			if ext == "AVX" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/arch:AVX>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-mavx>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/arch:AVX>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-mavx>')
 			elseif ext == "AVX2" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/arch:AVX2>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-mavx2>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/arch:AVX2>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-mavx2>')
 			elseif ext == "SSE" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/arch:SSE>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-msse>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/arch:SSE>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-msse>')
 			elseif ext == "SSE2" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/arch:SSE2>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-msse2>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/arch:SSE2>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-msse2>')
 			elseif ext == "SSE3" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-msse3>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-msse3>')
 			elseif ext == "SSSE3" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-mssse3>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-mssse3>')
 			elseif ext == "SSE4.1" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-msse4.1>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-msse4.1>')
 			elseif ext == "SSE4.2" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-msse4.2>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-msse4.2>')
 			elseif ext == "IA32" then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/arch:IA32>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/arch:IA32>')
 			elseif ext == "ALTIVEC" then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-maltivec>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-maltivec>')
 			end
 		end
 		return res
@@ -1190,7 +1239,7 @@ function m.generate(prj)
 			for _, ext in ipairs(cfg.isaextensions) do
 				local flag = isa_map[ext]
 				if flag then
-					table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:' .. flag .. '>')
+					table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:' .. flag .. '>')
 				end
 			end
 		end
@@ -1205,10 +1254,22 @@ function m.generate(prj)
 	end
 
 	-- CFLAGS/CXXFLAGS from toolset
-	local msvc_cflags = generator_expression(prj, function(cfg) return table.translate(p.tools.msc.getcflags(cfg), function(s) return string.format('$<$<COMPILE_LANG_AND_ID:C,MSVC>:%s>', s) end) end, table_expression)
-	local msvc_cxxflags = generator_expression(prj, function(cfg) return table.translate(p.tools.msc.getcxxflags(cfg), function(s) return string.format('$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:%s>', s) end) end, table_expression)
-	local gcc_cflags = generator_expression(prj, function(cfg) return table.translate(p.tools.gcc.getcflags(cfg), function(s) return string.format('$<$<AND:$<NOT:$<C_COMPILER_ID:MSVC>>,$<COMPILE_LANGUAGE:C>>:%s>', s) end) end, table_expression)
-	local gcc_cxxflags = generator_expression(prj, function(cfg) return table.translate(p.tools.gcc.getcxxflags(cfg), function(s) return string.format('$<$<AND:$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<COMPILE_LANGUAGE:CXX>>:%s>', s) end) end, table_expression)
+	-- The msc toolset quotes option values for cmd.exe (/wd"4828"), while CMake hands each option to the compiler as one
+	-- argument, quoted by itself: the toolset's quotes would reach the compiler, which clang-cl rejects.
+	-- Its /MP is left to the multiprocessorcompile options above, which give it to cl.exe alone
+	local function msvc_toolset_flags(flags, condition)
+		local res = {}
+		for _, flag in ipairs(flags) do
+			if flag ~= "/MP" then
+				table.insert(res, string.format('$<%s:%s>', condition, m.unquote(flag)))
+			end
+		end
+		return res
+	end
+	local msvc_cflags = generator_expression(prj, function(cfg) return msvc_toolset_flags(p.tools.msc.getcflags(cfg), '$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_FRONTEND_VARIANT:MSVC>>') end, table_expression)
+	local msvc_cxxflags = generator_expression(prj, function(cfg) return msvc_toolset_flags(p.tools.msc.getcxxflags(cfg), '$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>') end, table_expression)
+	local gcc_cflags = generator_expression(prj, function(cfg) return table.translate(p.tools.gcc.getcflags(cfg), function(s) return string.format('$<$<AND:$<NOT:$<C_COMPILER_FRONTEND_VARIANT:MSVC>>,$<COMPILE_LANGUAGE:C>>:%s>', s) end) end, table_expression)
+	local gcc_cxxflags = generator_expression(prj, function(cfg) return table.translate(p.tools.gcc.getcxxflags(cfg), function(s) return string.format('$<$<AND:$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>,$<COMPILE_LANGUAGE:CXX>>:%s>', s) end) end, table_expression)
 
 	if #msvc_cflags > 0 or #msvc_cxxflags > 0 or #gcc_cflags > 0 or #gcc_cxxflags > 0 then
 		_p(0, 'target_compile_options("%s" PRIVATE', prj.name)
@@ -1272,6 +1333,11 @@ function m.generate(prj)
 				table.insert(res, '-Wl,--start-group')
 			end
 			for _, link in ipairs(config.getlinks(cfg, "system", "fullpath")) do
+				-- premake gives a library named by its path relative to the project, which CMake would take for
+				-- a library name and extend (vulkan-1.lib.lib): CMake takes only an absolute path for a file
+				if link:find("/", 1, true) then
+					link = path.getabsolute(link, cfg.project.location)
+				end
 				table.insert(res, link)
 			end
 			if uselinkgroups then
@@ -1290,9 +1356,14 @@ function m.generate(prj)
 	end
 
 	-- setting link options
+	-- Like the compile options, the toolset's link options follow the compiler's frontend:
+	-- clang-cl links with MSVC's options whatever toolset premake was given
 	local all_link_options = generator_expression(prj, function(cfg)
 		local toolset = m.getcompiler(cfg)
-		return table.join(toolset.getldflags(cfg), cfg.linkoptions) end, table_expression)
+		local gnu_toolset = iif(toolset == p.tools.msc, p.tools.gcc, toolset)
+		local msvc_ldflags = table.translate(p.tools.msc.getldflags(cfg), function(s) return string.format('$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:%s>', m.unquote(s)) end)
+		local gnu_ldflags = table.translate(gnu_toolset.getldflags(cfg), function(s) return string.format('$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:%s>', s) end)
+		return table.join(msvc_ldflags, gnu_ldflags, cfg.linkoptions) end, table_expression)
 	if #all_link_options > 0 then
 		_p(0, 'target_link_options("%s" PRIVATE', prj.name)
 		for _, link_option in ipairs(all_link_options) do
@@ -1305,8 +1376,8 @@ function m.generate(prj)
 	local linkerfatalwarnings_opts = generator_expression(prj, function(cfg)
 		local res = {}
 		if cfg.linkerfatalwarnings and #cfg.linkerfatalwarnings > 0 then
-			table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/WX>')
-			table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wl,--fatal-warnings>')
+			table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/WX>')
+			table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-Wl,--fatal-warnings>')
 		end
 		return res
 	end, table_expression)
@@ -1322,7 +1393,7 @@ function m.generate(prj)
 	local linker_options = generator_expression(prj, function(cfg)
 		local res = {}
 		if cfg.linker == "LLD" then
-			table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fuse-ld=lld>')
+			table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fuse-ld=lld>')
 		end
 		return res
 	end, table_expression)
@@ -1337,7 +1408,7 @@ function m.generate(prj)
 	-- OpenMP link libraries
 	local openmp_link_options = generator_expression(prj, function(cfg)
 		if cfg.openmp == "On" then
-			return {"$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fopenmp>"}
+			return {"$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fopenmp>"}
 		end
 		return {}
 	end, table_expression)
@@ -1354,16 +1425,16 @@ function m.generate(prj)
 		local res = {}
 		if cfg.sanitize and #cfg.sanitize ~= 0 then
 			if table.contains(cfg.sanitize, "Address") then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=address>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fsanitize=address>')
 			end
 			if table.contains(cfg.sanitize, "Fuzzer") then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=fuzzer>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fsanitize=fuzzer>')
 			end
 			if table.contains(cfg.sanitize, "Thread") then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=thread>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fsanitize=thread>')
 			end
 			if table.contains(cfg.sanitize, "UndefinedBehavior") then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=undefined>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fsanitize=undefined>')
 			end
 		end
 		return res
@@ -1381,17 +1452,17 @@ function m.generate(prj)
 		local res = {}
 		if cfg.sanitize and #cfg.sanitize ~= 0 then
 			if table.contains(cfg.sanitize, "Address") then
-				table.insert(res, '$<$<CXX_COMPILER_ID:MSVC>:/fsanitize=address>')
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=address>')
+				table.insert(res, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/fsanitize=address>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fsanitize=address>')
 			end
 			if table.contains(cfg.sanitize, "Fuzzer") then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=fuzzer>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fsanitize=fuzzer>')
 			end
 			if table.contains(cfg.sanitize, "Thread") then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=thread>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fsanitize=thread>')
 			end
 			if table.contains(cfg.sanitize, "UndefinedBehavior") then
-				table.insert(res, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fsanitize=undefined>')
+				table.insert(res, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-fsanitize=undefined>')
 			end
 		end
 		return res
@@ -1427,9 +1498,9 @@ function m.generate(prj)
 	end, one_expression)
 	if #entrypoint > 0 then
 		_p(0, 'target_link_options("%s" PRIVATE', prj.name)
-		_p(1, '$<$<CXX_COMPILER_ID:MSVC>:/ENTRY:%s>', entrypoint)
-		_p(1, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-e>')
-		_p(1, '$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:%s>', entrypoint)
+		_p(1, '$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/ENTRY:%s>', entrypoint)
+		_p(1, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:-e>')
+		_p(1, '$<$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:%s>', entrypoint)
 		_p(0, ')')
 	end
 
@@ -1450,18 +1521,20 @@ function m.generate(prj)
 		if cfg.enablepch ~= p.OFF and cfg.pchheader then
 			local pch = cfg.pchheader
 			local found = false
+			-- The root CMakeLists.txt includes this project's file, so CMake resolves its relative paths from the workspace
+			local workspace_location = cfg.project.workspace.location
 
 			-- test locally in the project folder first (this is the most likely location)
 			local testname = path.join(cfg.project.basedir, pch)
 			if os.isfile(testname) then
-				pch = project.getrelative(cfg.project, testname)
+				pch = path.getrelative(workspace_location, testname)
 				found = true
 			else
 				-- else scan in all include dirs.
 				for _, incdir in ipairs(cfg.includedirs) do
 					testname = path.join(incdir, pch)
 					if os.isfile(testname) then
-						pch = project.getrelative(cfg.project, testname)
+						pch = path.getrelative(workspace_location, testname)
 						found = true
 						break
 					end
@@ -1469,14 +1542,15 @@ function m.generate(prj)
 			end
 
 			if not found then
-				pch = project.getrelative(cfg.project, path.getabsolute(pch))
+				pch = path.getrelative(workspace_location, path.getabsolute(pch))
 			end
 			return {pch}
 		end
 		return {}
 	end, one_expression)
 	if pch ~= "" then
-		_p(0, 'target_precompile_headers("%s" PUBLIC %s)', prj.name, pch)
+		-- Private like a premake project's precompiled header: the projects that link this one have their own
+		_p(0, 'target_precompile_headers("%s" PRIVATE %s)', prj.name, pch)
 	end
 
 	-- prebuild commands
