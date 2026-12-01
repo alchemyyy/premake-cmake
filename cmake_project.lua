@@ -546,7 +546,11 @@ function m.generate(prj)
 	end
 
 	local msvc_forceincludes = generator_expression(prj, function(cfg) return p.tools.msc.getforceincludes(cfg) end)
-	local gcc_forceincludes = generator_expression(prj, function(cfg) return p.tools.gcc.getforceincludes(cfg) end)
+	-- Each "-include <file>" stays one option: CMake drops a compile option that repeats an earlier one, so a second
+	-- bare -include would go, and its file would reach the compiler as a source
+	local gcc_forceincludes = generator_expression(prj, function(cfg)
+		return table.translate(p.tools.gcc.getforceincludes(cfg), function(option) return '"SHELL:' .. option .. '"' end)
+	end)
 	if #msvc_forceincludes > 0 or #gcc_forceincludes > 0 then
 		_p(0, '# force include')
 		_p(0, 'if (MSVC)')
