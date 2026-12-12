@@ -625,6 +625,8 @@ function m.generate(prj)
 				["C++20"] = 20,
 				["C++2b"] = 23,
 				["C++23"] = 23,
+				["C++2c"] = 26,
+				["C++26"] = 26,
 				["C++latest"] = 23,
 				["gnu++98"] = 98,
 				["gnu++0x"] = 11,
@@ -637,6 +639,8 @@ function m.generate(prj)
 				["gnu++20"] = 20,
 				["gnu++2b"] = 23,
 				["gnu++23"] = 23,
+				["gnu++2c"] = 26,
+				["gnu++26"] = 26,
 			}
 			local val = standard[cfg.cppdialect]
 			if val then
