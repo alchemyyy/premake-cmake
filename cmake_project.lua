@@ -1279,20 +1279,34 @@ function m.generate(prj)
 	-- CFLAGS/CXXFLAGS from toolset
 	-- The msc toolset quotes option values for cmd.exe (/wd"4828"), while CMake hands each option to the compiler as one
 	-- argument, quoted by itself: the toolset's quotes would reach the compiler, which clang-cl rejects.
-	-- Its /MP is left to the multiprocessorcompile options above, which give it to cl.exe alone
+	-- Its /MP is left to the multiprocessorcompile options above, which give it to cl.exe alone.
+	-- The language standard is CMake's, from C_STANDARD and CXX_STANDARD: a toolset's own spelling of it beside CMake's
+	-- (/std:c++23preview beside -clang:-std=c++23) leaves clang-cl one of them unused, a warning per source
+	local function is_standard_flag(flag)
+		return flag:find("^/std:") ~= nil or flag:find("^%-std=") ~= nil
+	end
 	local function msvc_toolset_flags(flags, condition)
 		local res = {}
 		for _, flag in ipairs(flags) do
-			if flag ~= "/MP" then
+			if flag ~= "/MP" and not is_standard_flag(flag) then
 				table.insert(res, string.format('$<%s:%s>', condition, m.unquote(flag)))
+			end
+		end
+		return res
+	end
+	local function gcc_toolset_flags(flags, condition)
+		local res = {}
+		for _, flag in ipairs(flags) do
+			if not is_standard_flag(flag) then
+				table.insert(res, string.format('$<%s:%s>', condition, flag))
 			end
 		end
 		return res
 	end
 	local msvc_cflags = generator_expression(prj, function(cfg) return msvc_toolset_flags(p.tools.msc.getcflags(cfg), '$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_FRONTEND_VARIANT:MSVC>>') end, table_expression)
 	local msvc_cxxflags = generator_expression(prj, function(cfg) return msvc_toolset_flags(p.tools.msc.getcxxflags(cfg), '$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>') end, table_expression)
-	local gcc_cflags = generator_expression(prj, function(cfg) return table.translate(p.tools.gcc.getcflags(cfg), function(s) return string.format('$<$<AND:$<NOT:$<C_COMPILER_FRONTEND_VARIANT:MSVC>>,$<COMPILE_LANGUAGE:C>>:%s>', s) end) end, table_expression)
-	local gcc_cxxflags = generator_expression(prj, function(cfg) return table.translate(p.tools.gcc.getcxxflags(cfg), function(s) return string.format('$<$<AND:$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>,$<COMPILE_LANGUAGE:CXX>>:%s>', s) end) end, table_expression)
+	local gcc_cflags = generator_expression(prj, function(cfg) return gcc_toolset_flags(p.tools.gcc.getcflags(cfg), '$<AND:$<NOT:$<C_COMPILER_FRONTEND_VARIANT:MSVC>>,$<COMPILE_LANGUAGE:C>>') end, table_expression)
+	local gcc_cxxflags = generator_expression(prj, function(cfg) return gcc_toolset_flags(p.tools.gcc.getcxxflags(cfg), '$<AND:$<NOT:$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>,$<COMPILE_LANGUAGE:CXX>>') end, table_expression)
 
 	if #msvc_cflags > 0 or #msvc_cxxflags > 0 or #gcc_cflags > 0 or #gcc_cxxflags > 0 then
 		_p(0, 'target_compile_options("%s" PRIVATE', prj.name)
